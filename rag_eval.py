@@ -47,22 +47,35 @@ def groups_hit(groups, pairs) -> list:
 
 
 RETRY_RE = re.compile(r"retry in ([\d.]+)s", re.I)
+TRANSIENT_MARKERS = (
+    "429", "RESOURCE_EXHAUSTED",
+    "503", "UNAVAILABLE",
+    "500", "INTERNAL",
+    "504", "DEADLINE_EXCEEDED",
+)
 
 
-def call_with_retry(pipeline, question, max_retries=3, default_wait=45):
-    """Call the pipeline silently; on a 429 / RESOURCE_EXHAUSTED wait the delay the API asks for."""
+def call_with_retry(pipeline, question, max_retries=4, default_wait=45):
+    """Call the pipeline silently; retry on 429 rate limits and transient 5xx server spikes."""
     for attempt in range(max_retries + 1):
         try:
             with contextlib.redirect_stdout(io.StringIO()):   # silence the pipeline's prints
                 return pipeline(question)
         except Exception as e:
             msg = str(e)
-            limited = "429" in msg or "RESOURCE_EXHAUSTED" in msg
-            if not limited or attempt == max_retries:
+            retryable = any(marker in msg for marker in TRANSIENT_MARKERS)
+            if not retryable or attempt == max_retries:
                 raise
+            is_rate_limit = "429" in msg or "RESOURCE_EXHAUSTED" in msg
             m = RETRY_RE.search(msg)
-            wait = (float(m.group(1)) if m else default_wait) + 3
-            print(f"  rate limited, waiting {wait:.0f}s (retry {attempt + 1}/{max_retries})")
+            if m:
+                wait = float(m.group(1)) + 3
+            elif is_rate_limit:
+                wait = default_wait
+            else:
+                wait = 15 * (attempt + 1)                     # 15s, 30s, 45s, 60s for 503/5xx
+            reason = "rate limited (429)" if is_rate_limit else "transient server error (5xx)"
+            print(f"  {reason}, waiting {wait:.0f}s (retry {attempt + 1}/{max_retries})")
             time.sleep(wait)
 
 
